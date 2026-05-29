@@ -18,8 +18,8 @@ class ONNXBackend(BaseBackend):
     """Microsoft ONNX Runtime inference backend with optional OpenCV DNN support.
 
     Loads and runs inference with ONNX models (.onnx files) using Microsoft ONNX Runtime with MIGraphX/CUDA/CoreML
-    execution providers, or OpenCV DNN for lightweight CPU inference. Supports IO binding for optimized CUDA inference
-    with static input shapes.
+    execution providers, or OpenCV DNN for lightweight CPU inference. Supports IO binding for optimized CUDA and
+    MIGraphX inference with static input shapes.
     """
 
     def __init__(self, weight: str | Path, device: torch.device, fp16: bool = False, format: str = "onnx"):
@@ -68,7 +68,7 @@ class ONNXBackend(BaseBackend):
             # Select execution provider
             available = onnxruntime.get_available_providers()
             device_id = self.device.index if isinstance(self.device, torch.device) and self.device.index else 0
-            use_cuda_io_binding = False
+            use_gpu_io_binding = False
             if gpu and "MIGraphXExecutionProvider" in available:
                 migraphx_options = {"device_id": str(device_id)}
                 if requested_fp16:
@@ -76,9 +76,15 @@ class ONNXBackend(BaseBackend):
                 if cache_dir := os.environ.get("ULTRALYTICS_MIGRAPHX_CACHE_DIR"):
                     migraphx_options["migraphx_model_cache_dir"] = cache_dir
                 providers = [("MIGraphXExecutionProvider", migraphx_options), "CPUExecutionProvider"]
+                use_gpu_io_binding = os.environ.get("ULTRALYTICS_MIGRAPHX_IO_BINDING", "1").lower() not in {
+                    "0",
+                    "false",
+                    "no",
+                    "off",
+                }
             elif gpu and "CUDAExecutionProvider" in available:
                 providers = [("CUDAExecutionProvider", {"device_id": device_id}), "CPUExecutionProvider"]
-                use_cuda_io_binding = True
+                use_gpu_io_binding = True
             elif self.device.type == "mps" and "CoreMLExecutionProvider" in available:
                 providers = ["CoreMLExecutionProvider", "CPUExecutionProvider"]
             else:
@@ -96,6 +102,7 @@ class ONNXBackend(BaseBackend):
             self.providers = self.session.get_providers()
             self.provider = self.providers[0] if self.providers else None
             self.provider_options = self.session.get_provider_options()
+            self.input_name = self.session.get_inputs()[0].name
             self.output_names = [x.name for x in self.session.get_outputs()]
 
             # Get metadata
@@ -110,8 +117,8 @@ class ONNXBackend(BaseBackend):
             if self.migraphx_fp16 and not self.fp16:
                 LOGGER.info("MIGraphX FP16 provider option is enabled; model input remains FP32.")
 
-            # Setup IO binding for CUDA
-            self.use_io_binding = not self.dynamic and use_cuda_io_binding
+            # Setup IO binding for CUDA and MIGraphX.
+            self.use_io_binding = not self.dynamic and use_gpu_io_binding
             if self.use_io_binding:
                 self.io = self.session.io_binding()
                 self.bindings = []
@@ -149,7 +156,7 @@ class ONNXBackend(BaseBackend):
             if self.device.type == "cpu":
                 im = im.cpu()
             self.io.bind_input(
-                name="images",
+                name=self.input_name,
                 device_type=im.device.type,
                 device_id=im.device.index if im.device.type == "cuda" else 0,
                 element_type=np.float16 if self.fp16 else np.float32,
@@ -159,7 +166,7 @@ class ONNXBackend(BaseBackend):
             self.session.run_with_iobinding(self.io)
             return self.bindings
         else:
-            return self.session.run(self.output_names, {self.session.get_inputs()[0].name: im.cpu().numpy()})
+            return self.session.run(self.output_names, {self.input_name: im.cpu().numpy()})
 
 
 class ONNXIMXBackend(ONNXBackend):
